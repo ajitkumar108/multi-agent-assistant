@@ -1,0 +1,14 @@
+# real config with your URL and keys
+backend/src/main/resources/application.yml
+
+# other secrets
+.env
+.env.*
+application-local.yml
+
+# build output
+target/
+node_modules/
+dist/
+.idea/
+.vscode/

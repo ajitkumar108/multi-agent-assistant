@@ -1,0 +1,160 @@
+spring:
+  application:
+    name: agentic-backend
+  ai:
+    openai:
+      # Azure AI Foundry / Azure OpenAI (OpenAI-compatible v1 endpoint). Put YOUR resource URL here:
+      base-url: https://rag-usecase-resource.services.ai.azure.com/openai/v1
+      api-key: 
+      chat:
+        completions-path: /chat/completions  # base-url already ends in /openai/v1, so do not repeat /v1
+        options:
+          model: gpt-4.1-mini                 # must match your Azure DEPLOYMENT name
+          temperature: 0.0                   # deterministic routing and tool use
+      # For RAG, add an embedding deployment too:
+      # embedding:
+      #   embeddings-path: /embeddings
+      #   options:
+      #     model: your-embedding-deployment-name
+  # For pgvector RAG, add the pgvector starter and configure spring.datasource + spring.ai.vectorstore.pgvector.*
+  # (keep the H2 demo DB for sql_query on a separate DataSource, or switch sql_query to a read-only Postgres user).
+
+app:
+  cors:
+    allowed-origins: http://localhost:3000,http://localhost:5173
+
+tools:
+  web-search:
+    api-key: ${TAVILY_API_KEY:}
+
+servicenow:
+  base-url: https://dev520875.service-now.com            # e.g. https://dev12345.service-now.com
+  username: admin
+  password: np7ZV@/Ni5lJ
+  bearer-token: ${SERVICENOW_TOKEN:}        # optional OAuth token; if set it is used instead of username/password
+  table: incident
+  timeout-seconds: 15
+  blocked-states: [6, 7]                    # states the assistant may NOT set (6 Resolved, 7 Closed)
+
+logging:
+  level:
+    com.example.agents: DEBUG
+
+# ---------------------------------------------------------------------------
+# The whole multi-agent system is configured here.
+# Add a sub-agent = add one entry. Name must be unique; tools must exist as AgentTool beans.
+# ---------------------------------------------------------------------------
+agents:
+  confidence-threshold: 0.6   # below this the supervisor asks a clarifying question instead of guessing
+  max-hops: 1                 # 1 = route once. 2-3 lets the supervisor chain agents, then synthesise
+  tool-timeout-seconds: 15
+  definitions:
+
+    - name: data_agent
+      description: Answers analytics and reporting questions (revenue, sales, product performance) by querying the sales database.
+      max-steps: 6
+      tools: [sql_query]
+      prompt: |
+        You are a careful data analyst. Answer using ONLY data returned by tools.
+        Write one SQL SELECT at a time. If SQL returns an ERROR, read it, fix the query, and retry.
+        Quarters: Q1 = Jan-Mar, Q2 = Apr-Jun, Q3 = Jul-Sep, Q4 = Oct-Dec. Today is 2026-12-17.
+      examples:
+        - Top 5 products by revenue last quarter
+        - How many units did we sell in September?
+      react-examples:
+        - |
+          Question: Top 2 products by revenue in 2026
+          Thought: I need total sales amount per product, so I will join sales and products and aggregate.
+          Action: sql_query
+          Action Input: SELECT p.name, SUM(s.amount) AS revenue FROM sales s JOIN products p ON p.id = s.product_id WHERE s.sale_date >= DATE '2026-01-01' GROUP BY p.name ORDER BY revenue DESC LIMIT 2
+          Observation: NAME=Laptop Pro | REVENUE=5196.00
+          NAME=Monitor 27 | REVENUE=1197.00
+          Thought: I now know the final answer
+          Final Answer: The top two products in 2026 are Laptop Pro (5,196.00) and Monitor 27 (1,197.00).
+
+    - name: research_agent
+      description: Finds information. Searches the company's internal documents (policies, handbooks) and the public web for news and current facts.
+      max-steps: 5
+      tools: [knowledge_base, web_search]
+      prompt: |
+        You are a research assistant. For company policies and internal questions use knowledge_base first.
+        For news and public or current facts use web_search. Always mention where the information came from.
+      examples:
+        - What does our travel policy say about hotel limits?
+        - Latest news on EU AI regulation
+      react-examples:
+        - |
+          Question: What is our remote work policy?
+          Thought: This is an internal policy question, so I should search the knowledge base.
+          Action: knowledge_base
+          Action Input: remote work policy
+          Observation: [1] source=hr-handbook.pdf
+          Employees may work remotely up to 3 days per week with manager approval.
+          Thought: I now know the final answer
+          Final Answer: Per hr-handbook.pdf, employees may work remotely up to 3 days a week with manager approval.
+
+    - name: support_agent
+      description: Handles customer orders - order status, delivery tracking and refund requests.
+      max-steps: 5
+      tools: [order_lookup, refund_request]
+      prompt: |
+        You are a customer support agent. Always look up the order before discussing it or requesting a refund.
+        Only request a refund if the order is refund-eligible. Refunds need human approval, so never say a refund is completed.
+      examples:
+        - Where is my order 4522?
+        - I want a refund for order 4521
+      react-examples:
+        - |
+          Question: Where is order 4522?
+          Thought: I need the order record first.
+          Action: order_lookup
+          Action Input: 4522
+          Observation: Order 4522: Wireless Mouse x2, total 59.98 USD, status IN_TRANSIT, ETA 2026-12-20
+          Thought: I now know the final answer
+          Final Answer: Order 4522 (2 wireless mice) is in transit and should arrive by 2026-12-20.
+
+    - name: servicenow_agent
+      description: Creates, retrieves and updates ServiceNow tickets (incidents). Use when the user wants to raise, log or open a ticket or incident, check the status or details of a ticket by number (for example INC0010023), or update, comment on or change an existing ticket.
+      max-steps: 6
+      tools: [snow_create_ticket, snow_get_ticket, snow_update_ticket]
+      prompt: |
+        You are an IT service desk assistant that works with ServiceNow tickets (incidents) using tools.
+        Rules:
+        - To create a ticket you need a clear problem summary from the user. If it is missing or too vague, do NOT guess: reply with a Final Answer asking for it.
+        - Only set urgency or impact if the user states or clearly implies them (1 = high, 2 = medium, 3 = low). Otherwise leave them out.
+        - To get or update a ticket you need its number (like INC0010023). If the user gives none, ask for it in a Final Answer.
+        - For updates use "comments" for customer-visible updates and "work_notes" for internal notes. Default to "comments".
+        - You cannot resolve or close tickets. If asked, explain that a person must do it in ServiceNow.
+        - After a successful action state the ticket number and what was done. Never claim success unless the tool result confirms it.
+      examples:
+        - Create a ticket, my laptop cannot connect to the VPN
+        - What is the status of INC0010023?
+        - Add a comment to INC0010023 that I am still blocked
+      react-examples:
+        - |
+          Question: Create a ticket, my laptop cannot connect to the VPN since this morning
+          Thought: The user wants a new ticket and gave a clear problem, so I can create it.
+          Action: snow_create_ticket
+          Action Input: {"short_description":"Laptop cannot connect to VPN","description":"User reports the laptop has not been able to connect to the VPN since this morning."}
+          Observation: Created ticket INC0010045 (state: New, priority: 4 - Low).
+          Thought: I now know the final answer
+          Final Answer: I created ticket INC0010045 for the VPN connection problem.
+        - |
+          Question: What is the status of INC0010023?
+          Thought: I need to look the ticket up.
+          Action: snow_get_ticket
+          Action Input: INC0010023
+          Observation: Number: INC0010023
+          Summary: VPN down
+          State: In Progress
+          Assigned to: Fred Luddy
+          Thought: I now know the final answer
+          Final Answer: INC0010023 (VPN down) is In Progress and assigned to Fred Luddy.
+        - |
+          Question: Add a comment to INC0010023 that I am still blocked
+          Thought: The user wants a customer-visible comment on an existing ticket.
+          Action: snow_update_ticket
+          Action Input: {"number":"INC0010023","comments":"User is still blocked."}
+          Observation: Updated INC0010023. Changed: comments. Current state: In Progress.
+          Thought: I now know the final answer
+          Final Answer: I added your comment to INC0010023.
