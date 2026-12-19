@@ -30,7 +30,7 @@ tools:
 servicenow:
   base-url: https://dev520875.service-now.com            # e.g. https://dev12345.service-now.com
   username: admin
-  password: np7ZV@/Ni5lJ
+  password: 
   bearer-token: ${SERVICENOW_TOKEN:}        # optional OAuth token; if set it is used instead of username/password
   table: incident
   timeout-seconds: 15
